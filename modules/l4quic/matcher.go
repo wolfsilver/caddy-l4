@@ -74,9 +74,10 @@ type quicPipeWriter struct {
 func (q quicPipeWriter) Write(p []byte) (int, error) {
 	// Only packets containing a QUIC Initial packet must meet the minimum
 	// datagram size. Follow-up packets, such as 0-RTT and Handshake packets,
-	// may be shorter.
+	// may be shorter. Oversized datagrams cannot be valid QUIC packets, so they
+	// are dropped without failing the match.
 	if len(p) > QUICPacketBytesMax {
-		return 0, errors.New("invalid length for quic packet")
+		return len(p), nil
 	}
 	return q.Writer.Write(p)
 }

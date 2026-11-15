@@ -49,6 +49,19 @@ func TestQuicPipeWriterAllowsShortFollowUpDatagrams(t *testing.T) {
 	}
 }
 
+func TestQuicPipeWriterDropsOversizedDatagrams(t *testing.T) {
+	payload := make([]byte, QUICPacketBytesMax+1)
+	var dst bytes.Buffer
+
+	n, err := (quicPipeWriter{Writer: &dst}).Write(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != len(payload) || dst.Len() != 0 {
+		t.Fatalf("expected %d bytes reported and nothing forwarded, got %d bytes reported and %d forwarded", len(payload), n, dst.Len())
+	}
+}
+
 func Test_MatchQUIC_Match(t *testing.T) {
 	isTesting = true
 	type test struct {
