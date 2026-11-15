@@ -18,10 +18,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"net/http"
+	"os"
+	"regexp"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -46,8 +51,13 @@ func init() {
 
 // Handler is a handler that can proxy connections.
 type Handler struct {
-	// Upstreams is the list of backends to proxy to.
+	// Upstreams is the static list of backends to proxy to.
 	Upstreams UpstreamPool `json:"upstreams,omitempty"`
+
+	// DynamicUpstreamsRaw is a module that discovers upstreams dynamically (per
+	// connection) instead of listing them statically — e.g. from DNS SRV
+	// records, so the backend set need not be restated in config.
+	DynamicUpstreamsRaw json.RawMessage `json:"dynamic_upstreams,omitempty" caddy:"namespace=layer4.proxy.upstreams inline_key=source"`
 
 	// Health checks update the status of backends, whether they are
 	// up or down. Down backends will not be proxied to.
@@ -60,9 +70,17 @@ type Handler struct {
 	// Ref: https://www.haproxy.org/download/1.8/doc/proxy-protocol.txt
 	ProxyProtocol string `json:"proxy_protocol,omitempty"`
 
+	// How long to wait for the other side of a connection once one side has
+	// finished sending (a half-closed connection) while nothing is received.
+	// Every read restarts the wait, so data still flowing in the other
+	// direction is never cut; when the wait elapses, the connection is closed.
+	// Default: 0 (wait until the other side finishes, however long it takes).
+	HalfCloseTimeout caddy.Duration `json:"half_close_timeout,omitempty"`
+
 	proxyProtocolVersion uint8
 
-	metrics *proxyMetrics
+	metrics          *proxyMetrics
+	dynamicUpstreams UpstreamSource
 
 	ctx    caddy.Context
 	logger *zap.Logger
@@ -78,6 +96,10 @@ func (*Handler) CaddyModule() caddy.ModuleInfo {
 
 // Provision sets up the handler.
 func (h *Handler) Provision(ctx caddy.Context) error {
+	if h.HalfCloseTimeout < 0 {
+		return fmt.Errorf("half_close_timeout: %s must not be negative", time.Duration(h.HalfCloseTimeout))
+	}
+
 	h.ctx = ctx
 	h.logger = ctx.Logger(h)
 	h.metrics = newProxyMetrics(ctx.GetMetricsRegistry())
@@ -101,8 +123,22 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("proxy_protocol: \"%s\" should be empty, or one of \"v1\" \"v2\"", proxyProtocol)
 	}
 
+	// load the dynamic upstreams source module, if configured
+	if h.DynamicUpstreamsRaw != nil {
+		mod, err := ctx.LoadModule(h, "DynamicUpstreamsRaw")
+		if err != nil {
+			return fmt.Errorf("loading dynamic upstreams source module: %v", err)
+		}
+		h.dynamicUpstreams = mod.(UpstreamSource)
+		// discovered upstreams are built by the source, so it needs the passive
+		// policy for Upstream.healthy() to honour max_fails
+		if pa, ok := h.dynamicUpstreams.(passivePolicyAware); ok && h.HealthChecks != nil {
+			pa.setPassivePolicy(h.HealthChecks.Passive)
+		}
+	}
+
 	// prepare upstreams
-	if len(h.Upstreams) == 0 {
+	if len(h.Upstreams) == 0 && h.dynamicUpstreams == nil {
 		return fmt.Errorf("no upstreams defined")
 	}
 	for i, ups := range h.Upstreams {
@@ -130,6 +166,11 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 			}
 			if h.HealthChecks.Active.Interval == 0 {
 				h.HealthChecks.Active.Interval = caddy.Duration(30 * time.Second)
+			}
+
+			// validate the HTTP probe (if any) and build its transport
+			if err := h.HealthChecks.Active.provision(h); err != nil {
+				return fmt.Errorf("active health checks: %v", err)
 			}
 
 			go h.activeHealthChecker()
@@ -164,9 +205,20 @@ func (h *Handler) Handle(down *layer4.Connection, _ layer4.Handler) error {
 	var proxyErr error
 	var upstream *Upstream
 
+	// determine the pool: dynamically discovered (per connection) or static
+	pool := h.Upstreams
+	if h.dynamicUpstreams != nil {
+		dynUpstreams, err := h.dynamicUpstreams.GetUpstreams(repl)
+		if err != nil {
+			h.logger.Error("getting dynamic upstreams", zap.Error(err))
+		} else {
+			pool = dynUpstreams
+		}
+	}
+
 	for {
 		// choose an available upstream
-		upstream = h.LoadBalancing.SelectionPolicy.Select(h.Upstreams, down)
+		upstream = h.LoadBalancing.SelectionPolicy.Select(pool, down)
 		if upstream == nil {
 			if proxyErr == nil {
 				proxyErr = fmt.Errorf("no upstreams available")
@@ -337,7 +389,7 @@ func (h *Handler) dialPeers(upstream *Upstream, repl *caddy.Replacer, down *laye
 				// for packet connection, prepend each message with pp
 				// unix connections always implement this interface while not necessarily in datagram mode
 				// ignore it unless the unix socket is in datagram mode
-				if _, ok := up.(net.PacketConn); ok && (!caddy.IsUnixNetwork(p.address.Network) || p.address.Network == "unixgram") {
+				if _, ok := up.(net.PacketConn); ok && (!caddy.IsUnixNetwork(addr.Network) || addr.Network == "unixgram") {
 					// only v2 supports UDP addresses
 					if header.Version == 2 {
 						la, _ := header.DestinationAddr.(*net.UDPAddr)
@@ -371,7 +423,7 @@ func (h *Handler) dialPeers(upstream *Upstream, repl *caddy.Replacer, down *laye
 		err = p.countConn(1)
 		if err != nil {
 			h.logger.Error("could not count connection",
-				zap.String("peer_address", p.address.String()),
+				zap.String("peer_address", addr.String()),
 				zap.Error(err))
 			return upConns, err
 		}
@@ -382,10 +434,13 @@ func (h *Handler) dialPeers(upstream *Upstream, repl *caddy.Replacer, down *laye
 
 // proxy proxies the downstream connection to all upstream connections.
 func (h *Handler) proxy(down *layer4.Connection, upConns []net.Conn) {
+	halfCloseTimeout := time.Duration(h.HalfCloseTimeout)
+
 	// every time we read from downstream, we write
 	// the same to each upstream; this is half of
 	// the proxy duplex
-	var downTee io.Reader = down
+	downReader := newHalfCloseReader(down, halfCloseTimeout)
+	var downTee io.Reader = downReader
 	for _, up := range upConns {
 		downTee = io.TeeReader(downTee, up)
 	}
@@ -393,13 +448,15 @@ func (h *Handler) proxy(down *layer4.Connection, upConns []net.Conn) {
 	var wg sync.WaitGroup
 	var downClosed atomic.Bool
 
-	for _, up := range upConns {
+	upReaders := make([]*halfCloseReader, len(upConns))
+	for i, up := range upConns {
+		upReaders[i] = newHalfCloseReader(up, halfCloseTimeout)
 		wg.Add(1)
 
-		go func(up net.Conn) {
+		go func(up net.Conn, upReader *halfCloseReader) {
 			defer wg.Done()
 
-			if _, err := io.Copy(down, up); err != nil {
+			if _, err := io.Copy(down, upReader); err != nil {
 				// If the downstream connection has been closed, we can assume this is
 				// the reason io.Copy() errored.  That's normal operation for UDP
 				// connections after idle timeout, so don't log an error in that case.
@@ -409,9 +466,14 @@ func (h *Handler) proxy(down *layer4.Connection, upConns []net.Conn) {
 						zap.String("remote_address", up.RemoteAddr().String()),
 						zap.Error(err),
 					)
+				} else if upReader.timedOut(err) {
+					h.logger.Debug("closing half-closed connection: upstream idle after the downstream finished",
+						zap.String("remote_address", up.RemoteAddr().String()),
+						zap.Duration("half_close_timeout", halfCloseTimeout),
+					)
 				}
 			}
-		}(up)
+		}(up, upReaders[i])
 	}
 
 	downConnClosedCh := make(chan struct{}, 1)
@@ -419,7 +481,12 @@ func (h *Handler) proxy(down *layer4.Connection, upConns []net.Conn) {
 	go func() {
 		// read from downstream until connection is closed;
 		// TODO: this pumps the reader, but writing into discard is a weird way to do it; could be avoided if we used io.Pipe - see _gitignore/oldtee.go.txt
-		_, _ = io.Copy(io.Discard, downTee)
+		if _, err := io.Copy(io.Discard, downTee); downReader.timedOut(err) {
+			h.logger.Debug("closing half-closed connection: downstream idle after the upstreams finished",
+				zap.String("remote_address", down.RemoteAddr().String()),
+				zap.Duration("half_close_timeout", halfCloseTimeout),
+			)
+		}
 		downConnClosedCh <- struct{}{}
 
 		// Shut down the writing side of all upstream connections, in case
@@ -432,11 +499,15 @@ func (h *Handler) proxy(down *layer4.Connection, upConns []net.Conn) {
 		// intentional closure by setting this flag.
 		downClosed.Store(true)
 		for _, up := range upConns {
-			if conn, ok := up.(closeWriter); ok {
-				_ = conn.CloseWrite()
-			} else {
+			if !closeWrite(up) {
 				_ = up.Close()
 			}
+		}
+
+		// The downstream has finished sending: do not wait for longer than the
+		// half-close timeout for an upstream that sends nothing.
+		for _, upReader := range upReaders {
+			upReader.arm()
 		}
 	}()
 
@@ -445,12 +516,50 @@ func (h *Handler) proxy(down *layer4.Connection, upConns []net.Conn) {
 
 	// Shut down the writing side of the downstream connection, in case that
 	// the upstream connections are all half closed.
-	if downConn, ok := down.Conn.(closeWriter); ok {
-		_ = downConn.CloseWrite()
-	}
+	closeWrite(down.Conn)
+
+	// The upstreams have finished sending: do not wait for longer than the
+	// half-close timeout for a downstream that sends nothing.
+	downReader.arm()
 
 	// Wait for reading from the downstream connection, if possible.
 	<-downConnClosedCh
+}
+
+// halfCloseReader reads from a connection and, once armed, fails as soon as
+// the connection has been idle for the timeout: every read moves the deadline
+// forward, so a connection that keeps receiving data is not cut. It is armed
+// when the other side of the proxied connection has finished sending. A zero
+// timeout never arms it.
+type halfCloseReader struct {
+	conn    net.Conn
+	timeout time.Duration
+	armed   atomic.Bool
+}
+
+func newHalfCloseReader(conn net.Conn, timeout time.Duration) *halfCloseReader {
+	return &halfCloseReader{conn: conn, timeout: timeout}
+}
+
+func (r *halfCloseReader) Read(p []byte) (int, error) {
+	if r.armed.Load() {
+		_ = r.conn.SetReadDeadline(time.Now().Add(r.timeout))
+	}
+	return r.conn.Read(p)
+}
+
+// arm starts the idle timeout, including for a read that is already blocked.
+func (r *halfCloseReader) arm() {
+	if r.timeout <= 0 {
+		return
+	}
+	r.armed.Store(true)
+	_ = r.conn.SetReadDeadline(time.Now().Add(r.timeout))
+}
+
+// timedOut reports whether err is the idle timeout of an armed reader.
+func (r *halfCloseReader) timedOut(err error) bool {
+	return r.armed.Load() && errors.Is(err, os.ErrDeadlineExceeded)
 }
 
 // countFailure is used with passive health checks. It
@@ -496,6 +605,12 @@ func (h *Handler) countFailure(p *peer) {
 
 // Cleanup cleans up the resources made by h during provisioning.
 func (h *Handler) Cleanup() error {
+	// release any idle connections of the HTTP health check probe (keep-alives
+	// are currently disabled, so this is a safeguard should they be enabled)
+	if h.HealthChecks != nil && h.HealthChecks.Active != nil {
+		h.HealthChecks.Active.closeIdleConnections()
+	}
+
 	// remove hosts from our config from the pool
 	for _, upstream := range h.Upstreams {
 		for _, dialAddr := range upstream.Dial {
@@ -515,6 +630,15 @@ func (h *Handler) Cleanup() error {
 //		health_fall <int>
 //		health_rise <int>
 //		close_if_unhealthy
+//		health_uri <path>
+//		health_status <code|class>
+//		health_headers {
+//			<name> [<values...>]
+//		}
+//		health_method <method>
+//		health_request_body <body>
+//		health_body <regexp>
+//		health_follow_redirects
 //
 //		# passive health check options
 //		fail_duration <duration>
@@ -527,6 +651,13 @@ func (h *Handler) Cleanup() error {
 //		lb_try_interval <duration>
 //
 //		proxy_protocol <v1|v2>
+//		half_close_timeout <duration>
+//
+//		# discover upstreams dynamically instead of listing them
+//		# (at most one dynamic source per proxy)
+//		dynamic <source> [<args...>] {
+//			...
+//		}
 //
 //		# multiple upstream options are supported
 //		upstream [<args...>] {
@@ -545,9 +676,12 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	var (
 		hasHealthInterval, hasHealthPort, hasHealthTimeout  bool // active health check options
 		hasHealthFall, hasHealthRise, hasCloseIfUnhealthy   bool // active health check thresholds
+		hasHealthURI, hasHealthStatus, hasHealthHeaders     bool // active HTTP health check options
+		hasHealthMethod, hasHealthRequestBody               bool // active HTTP health check options
+		hasHealthBody, hasHealthFollowRedirects             bool // active HTTP health check options
 		hasFailDuration, hasMaxFails, hasUnhealthyConnCount bool // passive health check options
 		hasLBPolicy, hasLBTryDuration, hasLBTryInterval     bool // load balancing options
-		hasProxyProtocol                                    bool
+		hasProxyProtocol, hasHalfCloseTimeout               bool
 	)
 	for nesting := d.Nesting(); d.NextBlock(nesting); {
 		optionName := d.Val()
@@ -642,6 +776,83 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				h.HealthChecks.Active = &ActiveHealthChecks{}
 			}
 			h.HealthChecks.Active.Rise, hasHealthRise = int(val), true
+		case "health_uri":
+			if hasHealthURI {
+				return d.Errf("duplicate %s option '%s'", wrapper, optionName)
+			}
+			if d.CountRemainingArgs() != 1 {
+				return d.ArgErr()
+			}
+			d.NextArg()
+			if _, err := validateHealthURI(d.Val()); err != nil {
+				return d.Errf("parsing %s option '%s': %v", wrapper, optionName, err)
+			}
+			h.activeHealthChecks().URI, hasHealthURI = d.Val(), true
+		case "health_status":
+			if hasHealthStatus {
+				return d.Errf("duplicate %s option '%s'", wrapper, optionName)
+			}
+			if d.CountRemainingArgs() != 1 {
+				return d.ArgErr()
+			}
+			d.NextArg()
+			status, err := parseStatusCode(d.Val())
+			if err != nil {
+				return d.Errf("parsing %s option '%s': %v", wrapper, optionName, err)
+			}
+			h.activeHealthChecks().ExpectStatus, hasHealthStatus = status, true
+		case "health_headers":
+			if hasHealthHeaders {
+				return d.Errf("duplicate %s option '%s'", wrapper, optionName)
+			}
+			healthHeaders := make(http.Header)
+			for nesting := d.Nesting(); d.NextBlock(nesting); {
+				key := d.Val()
+				values := d.RemainingArgs()
+				if len(values) == 0 {
+					values = append(values, "")
+				}
+				healthHeaders[key] = append(healthHeaders[key], values...)
+			}
+			h.activeHealthChecks().Headers, hasHealthHeaders = healthHeaders, true
+		case "health_method":
+			if hasHealthMethod {
+				return d.Errf("duplicate %s option '%s'", wrapper, optionName)
+			}
+			if d.CountRemainingArgs() != 1 {
+				return d.ArgErr()
+			}
+			d.NextArg()
+			h.activeHealthChecks().Method, hasHealthMethod = d.Val(), true
+		case "health_request_body":
+			if hasHealthRequestBody {
+				return d.Errf("duplicate %s option '%s'", wrapper, optionName)
+			}
+			if d.CountRemainingArgs() != 1 {
+				return d.ArgErr()
+			}
+			d.NextArg()
+			h.activeHealthChecks().Body, hasHealthRequestBody = d.Val(), true
+		case "health_body":
+			if hasHealthBody {
+				return d.Errf("duplicate %s option '%s'", wrapper, optionName)
+			}
+			if d.CountRemainingArgs() != 1 {
+				return d.ArgErr()
+			}
+			d.NextArg()
+			if _, err := regexp.Compile(d.Val()); err != nil {
+				return d.Errf("parsing %s option '%s': compiling regular expression: %v", wrapper, optionName, err)
+			}
+			h.activeHealthChecks().ExpectBody, hasHealthBody = d.Val(), true
+		case "health_follow_redirects":
+			if hasHealthFollowRedirects {
+				return d.Errf("duplicate %s option '%s'", wrapper, optionName)
+			}
+			if d.CountRemainingArgs() != 0 {
+				return d.ArgErr()
+			}
+			h.activeHealthChecks().FollowRedirects, hasHealthFollowRedirects = true, true
 		case "fail_duration":
 			if hasFailDuration {
 				return d.Errf("duplicate %s option '%s'", wrapper, optionName)
@@ -773,6 +984,41 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.Errf("duplicate %s option '%s'", wrapper, optionName)
 			}
 			_, h.ProxyProtocol, hasProxyProtocol = d.NextArg(), d.Val(), true
+		case "dynamic":
+			if h.DynamicUpstreamsRaw != nil {
+				return d.Errf("duplicate %s option '%s': only one dynamic upstream source is supported", wrapper, optionName)
+			}
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			sourceName := d.Val()
+			unm, err := caddyfile.UnmarshalModule(d, "layer4.proxy.upstreams."+sourceName)
+			if err != nil {
+				return err
+			}
+			source, ok := unm.(UpstreamSource)
+			if !ok {
+				return d.Errf("module '%s' is not an upstream source", sourceName)
+			}
+			sourceRaw := caddyconfig.JSON(source, nil)
+			sourceRaw, err = layer4.SetModuleNameInline("source", sourceName, sourceRaw)
+			if err != nil {
+				return d.Errf("re-encoding module '%s' configuration: %v", sourceName, err)
+			}
+			h.DynamicUpstreamsRaw = sourceRaw
+		case "half_close_timeout":
+			if hasHalfCloseTimeout {
+				return d.Errf("duplicate %s option '%s'", wrapper, optionName)
+			}
+			if d.CountRemainingArgs() != 1 {
+				return d.ArgErr()
+			}
+			d.NextArg()
+			dur, err := caddy.ParseDuration(d.Val())
+			if err != nil {
+				return d.Errf("parsing %s option '%s' duration: %v", wrapper, optionName, err)
+			}
+			h.HalfCloseTimeout, hasHalfCloseTimeout = caddy.Duration(dur), true
 		case "upstream":
 			u := &Upstream{}
 			if err := u.UnmarshalCaddyfile(d.NewFromNextSegment()); err != nil {
@@ -797,6 +1043,35 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 // allows the state of remote hosts to be preserved
 // through config reloads.
 var peers = caddy.NewUsagePool()
+
+// activeHealthChecks returns h's active health check configuration,
+// creating it if needed.
+func (h *Handler) activeHealthChecks() *ActiveHealthChecks {
+	if h.HealthChecks == nil {
+		h.HealthChecks = &HealthChecks{}
+	}
+	if h.HealthChecks.Active == nil {
+		h.HealthChecks.Active = &ActiveHealthChecks{}
+	}
+	return h.HealthChecks.Active
+}
+
+// parseStatusCode parses the health_status Caddyfile value. It accepts a full
+// status code ("200") or a status class in "Nxx" form ("2xx"), the latter
+// returned as the single class digit (e.g. 2), matching ExpectStatus semantics.
+func parseStatusCode(s string) (int, error) {
+	if len(s) == 3 && (s[1] == 'x' || s[1] == 'X') && (s[2] == 'x' || s[2] == 'X') {
+		if s[0] >= '1' && s[0] <= '5' {
+			return int(s[0] - '0'), nil
+		}
+		return 0, fmt.Errorf("invalid status class %q", s)
+	}
+	code, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid status code %q", s)
+	}
+	return code, nil
+}
 
 // Interface guards
 var (
@@ -1015,6 +1290,25 @@ func dialWithLocalAddrs(localAddrs []net.Addr, network, addr string) (net.Conn, 
 	return nil, lastErr
 }
 
+// dialWithLocalAddrsContext is dialWithLocalAddrs bounded by ctx.
+func dialWithLocalAddrsContext(ctx context.Context, localAddrs []net.Addr, network, addr string) (net.Conn, error) {
+	if len(localAddrs) == 0 {
+		var d net.Dialer
+		return d.DialContext(ctx, network, addr)
+	}
+
+	var lastErr error
+	for _, la := range localAddrs {
+		d := &net.Dialer{LocalAddr: la}
+		conn, err := d.DialContext(ctx, network, addr)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
 func tlsDialWithLocalAddrs(localAddrs []net.Addr, network, addr string, cfg *tls.Config) (net.Conn, error) {
 	if len(localAddrs) == 0 {
 		return tls.Dial(network, addr, cfg)
@@ -1037,6 +1331,27 @@ func tlsDialWithLocalAddrs(localAddrs []net.Addr, network, addr string, cfg *tls
 type closeWriter interface {
 	// CloseWrite shuts down the writing side of the connection.
 	CloseWrite() error
+}
+
+// closeWrite shuts down the writing side of conn and reports whether conn
+// supports it. On a TLS connection, CloseWrite only sends close_notify and
+// does not shut down the underlying connection, so the writing side of the
+// underlying connection is shut down as well: the peer gets the same TCP FIN
+// it would get if no TLS was involved.
+func closeWrite(conn net.Conn) bool {
+	switch c := conn.(type) {
+	case *layer4.Connection:
+		return closeWrite(c.Conn)
+	case *tls.Conn:
+		_ = c.CloseWrite()
+		closeWrite(c.NetConn())
+		return true
+	case closeWriter:
+		_ = c.CloseWrite()
+		return true
+	default:
+		return false
+	}
 }
 
 // Ensure we notice if CloseWrite changes for these important connections

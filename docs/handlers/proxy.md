@@ -23,6 +23,12 @@ endpoint), labeled by `upstream`:
 
 The handler has the following optional fields:
 
+- `half_close_timeout` may specify how long to wait for the other side of a connection once one side has finished
+  sending (a half-closed connection) while nothing is received from it. Every read restarts the wait, so data still
+  flowing in the other direction is never cut; when the wait elapses, the connection is closed. By default, it equals
+  `0`, and the handler waits until the other side finishes, however long it takes. It is similar to HAProxy's
+  `timeout client-fin` and `timeout server-fin`.
+
 - `health_checks` may contain a `l4proxy.HealthChecks` structure which includes `active` (`l4proxy.ActiveHealthChecks`)
   and `passive` (`l4proxy.PassiveHealthChecks`) fields (valid for JSON). In a Caddyfile, multiple options are used to
   fill these structures as described below.
@@ -35,6 +41,40 @@ The handler has the following optional fields:
 
 - `upstreams` may contain a list of `l4proxy.Upstream` structures (valid for JSON). In a Caddyfile, multiple `upstream`
   options or blocks are unmarshalled into a list of such structures.
+
+- `dynamic_upstreams` may contain an upstream-source module that discovers the upstreams at runtime instead of listing
+  them statically, so the backend set need not be restated in config when DNS already publishes it. In a Caddyfile it
+  is `dynamic <source> { ... }`. **Only one dynamic source can be configured per proxy handler**: a second `dynamic`
+  option is rejected, and `dynamic_upstreams` in JSON holds a single source, not a list. Three DNS sources are
+  provided:
+  - `srv` resolves SRV records. Options: `service`, `proto`, `name` (or just `name` for the full domain), `refresh`
+    (default `1m`), `grace_period` (serve stale results for this long on lookup failure), `dial_network`.
+  - `a` resolves A records (IPv4) for a `name` on a configured `port`. Options: `name`, `port`, `refresh`,
+    `grace_period`, `dial_network`.
+  - `aaaa` resolves AAAA records (IPv6); same options as `a`. The two are separate sources named after the DNS
+    record type, so `a` returns only IPv4 and `aaaa` only IPv6; pick one record type per proxy.
+
+  When `dynamic_upstreams` is configured, the static `upstreams` list may be empty. A few behaviours are worth knowing:
+  - **`a` and `aaaa` cannot be combined.** Because a proxy takes only one dynamic source, a single proxy cannot
+    discover both the IPv4 and the IPv6 addresses of a name. For a dual-stack backend set, publish SRV records and use
+    `srv`, whose targets may resolve to both address families.
+  - **Source fields accept only global placeholders.** `service`, `proto`, `name` and `port` may use placeholders
+    that are the same for every connection, such as `{env.*}`. These are filled in once, when the config is loaded.
+    Per-connection placeholders (e.g. `{l4.tls.server_name}`) are rejected with an error, because results are cached
+    once per source.
+  - **Discovered upstreams use TCP by default.** For a UDP listener, set `dial_network udp` on the source.
+  - **Lookup failures fall back to the static list.** If a refresh fails (and `grace_period` is not keeping an earlier
+    result alive), the handler proxies to the statically-configured `upstreams` instead. That list is usually empty with
+    dynamic upstreams, so the connection fails with `no upstreams available`.
+  - **`grace_period` serves stale results for as long as lookups keep failing**, not for a fixed window after the last
+    good result: each failed refresh pushes the window forward. While DNS is down, the last good set is used
+    indefinitely.
+  - **A refresh briefly blocks the connections served by that source.** The lookup runs while the source's lock is held,
+    so a slow resolver delays new connections through that one source (not other proxies) until it returns.
+  - **Discovered upstreams are bare.** Per-upstream settings — `tls` (so there is no TLS to the backend),
+    `max_connections`, `weight`, `local_address`, and the PROXY-protocol options — apply only to statically-listed
+    upstreams, not to discovered ones. SRV record priority and weight are not used. Active health checks also run on
+    statically-configured upstreams only; passive health checking and connection counting still apply to dynamic ones.
 
 **Active health checks** occur independently in a background goroutine. They run in the background on a timer.
 To minimally enable active health checks, set `active` field equal to an empty structure inside `health_checks` in
@@ -55,6 +95,41 @@ Active health check options include `health_interval`, `health_port` and `health
 
 - `health_rise` is the number of consecutive successful active health checks required to mark an unhealthy upstream
   healthy again (by default, `1`).
+
+By default an active health check is a raw TCP dial. It can instead probe over HTTP, which lets the proxy follow an
+application-level signal (e.g. a primary-election endpoint such as Patroni's `/primary`) rather than mere port
+liveness. The HTTP probe is enabled by setting `health_uri`. Its fields and Caddyfile options are those of Caddy's
+`reverse_proxy` active health checks (see `caddyhttp/reverseproxy/healthchecks.go`), of which the request building and
+response matching are ported into `l4proxy`; they correspond to the fields of the `l4proxy.ActiveHealthChecks`
+structure as follows:
+
+- `health_uri` (`uri`) is the request path and query (e.g. `/primary`), which must start with `/`. When set, the check
+  is performed over HTTP (on `health_port` if configured, otherwise the dial port) instead of a raw TCP dial;
+
+- `health_status` (`expect_status`) is the status code considered healthy (by default, any `2xx`). A class such as `2xx`
+  matches any status of that class;
+
+- `health_body` (`expect_body`) is a regular expression the response body must match for the upstream to be healthy;
+
+- `health_method` (`method`) is the HTTP method (by default, `GET`);
+
+- `health_request_body` (`body`) is the body to send with the request;
+
+- `health_headers` (`headers`) is a block of request headers to set, one `<name> [<values...>]` per line. A `Host`
+  entry sets the request's `Host`;
+
+- `health_follow_redirects` (`follow_redirects`) follows HTTP redirects, which is off by default. A redirect target is
+  dialed with the settings of the upstream being checked (`local_address`, `resolver_preference` and TLS, including
+  `tls_server_name`), so redirects to a different host may not behave as expected;
+
+- `max_size` (JSON only) limits how much of the response body is downloaded.
+
+There is no option to enable TLS or to skip certificate verification for the probe. The probe uses HTTPS if, and only
+if, the upstream has TLS enabled (`tls` in a Caddyfile upstream block), and then trusts the upstream exactly like
+proxied connections do: the upstream's `tls_*` options, such as `tls_insecure_skip_verify`, `tls_trust_pool` and
+`tls_server_name`, apply. The probe also dials like proxied connections do, honoring `local_address` and
+`resolver_preference`. Its result is processed like that of a TCP check: `health_fall`, `health_rise`,
+`close_if_unhealthy` and the upstream health metrics all apply. The HTTP probe requires TCP upstreams.
 
 **Passive health checks** monitor proxied connections for errors or timeouts. To minimally enable passive health checks,
 set `passive` field equal to an empty structure inside `health_checks` in a JSON configuration or include any passive
@@ -199,6 +274,7 @@ proxy [<upstreams...>] {
     lb_try_duration <duration>
     lb_try_interval <duration>
     
+    half_close_timeout <duration>
     proxy_protocol <v1|v2>
     
     # multiple upstream options are supported
@@ -299,6 +375,7 @@ filled at random:
                     lb_policy round_robin
                     lb_try_duration 5s
                     lb_try_interval 15s
+                    half_close_timeout 30s
                     proxy_protocol v2
                     upstream 10.0.0.1:8080
                     upstream 10.0.0.2:8080 10.0.0.2:8888
@@ -344,6 +421,7 @@ JSON equivalent to the caddyfile config provided above:
                         {
                             "handle": [
                                 {
+                                    "half_close_timeout": 30000000000,
                                     "handler": "proxy",
                                     "health_checks": {
                                         "active": {
