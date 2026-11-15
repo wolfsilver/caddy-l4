@@ -29,6 +29,7 @@ import (
 	"math"
 	"math/big"
 	"net"
+	"os"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -53,9 +54,10 @@ var isTesting bool
 type MatchQUIC struct {
 	MatchersRaw caddy.ModuleMap `json:"-" caddy:"namespace=tls.handshake_match"`
 
-	matchers []caddytls.ConnectionMatcher
-	quicConf *quic.Config
-	tlsConf  *tls.Config
+	matchers      []caddytls.ConnectionMatcher
+	quicConf      *quic.Config
+	tlsConf       *tls.Config
+	acceptTimeout time.Duration
 }
 
 // CaddyModule returns the Caddy module information.
@@ -180,7 +182,7 @@ func (m *MatchQUIC) Match(cx *layer4.Connection) (bool, error) {
 	}
 
 	// Prepare a context with a deadline
-	qContext, qCancel := context.WithDeadline(context.Background(), time.Now().Add(QUICAcceptTimeout))
+	qContext, qCancel := context.WithDeadline(context.Background(), time.Now().Add(m.acceptTimeout))
 
 	// spawn a new go routine to monitor new data. It's possible the available data is enough to determine the quic connection and the context is wrongly canceled.
 	done := make(chan struct{})
@@ -333,6 +335,19 @@ func (m *MatchQUIC) Provision(ctx caddy.Context) error {
 	// Initialize a new QUIC config
 	m.quicConf = &quic.Config{}
 
+	// Accept timeout: default unless overridden by environment variable
+	m.acceptTimeout = QUICAcceptTimeout
+	if v, ok := os.LookupEnv(QUICAcceptTimeoutEnv); ok && v != "" {
+		d, perr := time.ParseDuration(v)
+		if perr != nil {
+			return fmt.Errorf("parsing %s: %v", QUICAcceptTimeoutEnv, perr)
+		}
+		if d <= 0 {
+			return fmt.Errorf("%s must be positive, got %s", QUICAcceptTimeoutEnv, v)
+		}
+		m.acceptTimeout = d
+	}
+
 	return nil
 }
 
@@ -443,7 +458,8 @@ const (
 )
 
 const (
-	QUICAcceptTimeout = 100 * time.Millisecond
+	QUICAcceptTimeout    = 100 * time.Millisecond
+	QUICAcceptTimeoutEnv = "CADDY_L4_QUIC_ACCEPT_TIMEOUT"
 
 	QUICCertificateCommonName     = "layer4"
 	QUICCertificateOrganization   = "caddy"

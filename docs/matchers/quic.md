@@ -143,6 +143,19 @@ JSON equivalent to the caddyfile config provided above:
 }
 ```
 
+## Environment variables
+
+After the first QUIC datagram is matched, the matcher waits for the QUIC handshake to produce an ALPN/SNI result.
+If the handshake does not complete within the accept timeout, the matcher reports no match and the next route is tried.
+The accept timeout defaults to `100ms`. Clients may retransmit their initial packets later than that
+(for example, sing-box TUIC clients retransmit at about 200ms), so a longer timeout can avoid intermittent misses.
+
+- `CADDY_L4_QUIC_ACCEPT_TIMEOUT` sets the accept timeout as a Go duration, e.g. `500ms` or `1s`.
+  Values that fail to parse or are not positive make the config fail to load.
+  Unset or empty keeps the default `100ms`.
+
+A longer timeout delays the fall-through to the next route for connections that do not match.
+
 ## Contributing
 
 See the contributing section for [`tls` matcher](/docs/matchers/tls.md).

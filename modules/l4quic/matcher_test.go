@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"go.uber.org/zap"
@@ -154,7 +155,7 @@ func Test_MatchQUIC_Match(t *testing.T) {
 //
 // We exercise this by feeding a truncated QUIC initial packet: it passes
 // the byte-level checks at the top of Match(), but never produces a valid
-// handshake, so Accept() blocks until QUICAcceptTimeout (100ms) fires.
+// handshake, so Accept() blocks until QUICAcceptTimeout fires.
 // With isTesting=true the WaitForMore goroutine short-circuits, so the
 // only qContext exit path is DeadlineExceeded.
 func Test_MatchQUIC_DeadlineReturnsNotMatched(t *testing.T) {
@@ -191,6 +192,43 @@ func Test_MatchQUIC_DeadlineReturnsNotMatched(t *testing.T) {
 	}
 	if err != nil {
 		t.Fatalf("Match returned err=%v for deadline-exceeded path; want nil so layer4 marks NotMatched and falls through (returning ErrConsumedAllPrefetchedBytes here would block the route loop until matchingTimeout)", err)
+	}
+}
+
+func Test_MatchQUIC_AcceptTimeoutFromEnv(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		want    time.Duration
+		wantErr bool
+	}{
+		{name: "unset uses default", env: "", want: QUICAcceptTimeout},
+		{name: "valid override", env: "500ms", want: 500 * time.Millisecond},
+		{name: "invalid value", env: "fast", wantErr: true},
+		{name: "zero is rejected", env: "0s", wantErr: true},
+		{name: "negative is rejected", env: "-1ms", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(QUICAcceptTimeoutEnv, tc.env)
+			ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+			defer cancel()
+
+			m := &MatchQUIC{}
+			err := m.Provision(ctx)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("Provision succeeded with %q; want error", tc.env)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Provision: %v", err)
+			}
+			if m.acceptTimeout != tc.want {
+				t.Fatalf("acceptTimeout = %v; want %v", m.acceptTimeout, tc.want)
+			}
+		})
 	}
 }
 
