@@ -133,6 +133,17 @@ func (m *MatchQUIC) Match(cx *layer4.Connection) (bool, error) {
 
 	// Create a new fakePacketConn pipe
 	serverFPC, clientFPC := newFakePacketConnPipe(&fakePipeAddr{ID: newRand(), TS: time.Now()}, nil)
+	// net.Pipe is synchronous: the QUIC server's responses block until read.
+	// Nothing consumes them here, so discard them to keep the transport running.
+	// The goroutine exits when clientFPC is closed in the deferred cleanup below.
+	go func() {
+		drain := make([]byte, 2048)
+		for {
+			if _, err := clientFPC.Read(drain); err != nil {
+				return
+			}
+		}
+	}()
 
 	// Create a new quic.Transport
 	qTransport := quic.Transport{
@@ -201,8 +212,9 @@ func (m *MatchQUIC) Match(cx *layer4.Connection) (bool, error) {
 		if isTesting {
 			return
 		}
-		_ = cx.WaitForMore(qContext)
-		qCancel()
+		if err := cx.WaitForMore(qContext); err == nil {
+			qCancel()
+		}
 	}()
 
 	// Accept a new quic.EarlyConnection
